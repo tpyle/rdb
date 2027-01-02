@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"time"
 
 	"github.com/tpyle/rdb/internal/change"
 	"github.com/tpyle/rdb/internal/store"
@@ -67,6 +69,19 @@ func readFrame(r io.Reader) (typ byte, payload []byte, err error) {
 		return 0, nil, err
 	}
 	return head[0], payload, nil
+}
+
+// patient reads from a connection and gives every read its own deadline.
+// A frame of any size gets through as long as data keeps arriving; only
+// silence for the whole timeout ends the read.
+type patient struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (p patient) Read(b []byte) (int, error) {
+	_ = p.conn.SetReadDeadline(time.Now().Add(p.timeout))
+	return p.conn.Read(b)
 }
 
 // enc builds a payload.

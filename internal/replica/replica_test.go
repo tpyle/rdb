@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tpyle/rdb/internal/change"
+	"github.com/tpyle/rdb/internal/hlc"
 	"github.com/tpyle/rdb/internal/store"
 	"github.com/tpyle/rdb/internal/transport"
 )
@@ -62,6 +63,10 @@ type node struct {
 	migr []string
 	// every overrides the interval of discovery.
 	every time.Duration
+	// heartbeat overrides the keep-alive interval.
+	heartbeat time.Duration
+	// clock replaces the system clock of the store.
+	clock *hlc.Clock
 
 	mu   sync.Mutex
 	logs []string
@@ -72,6 +77,10 @@ func (n *node) config() Config {
 	if n.every > 0 {
 		every = n.every
 	}
+	heartbeat := 50 * time.Millisecond
+	if n.heartbeat > 0 {
+		heartbeat = n.heartbeat
+	}
 	return Config{
 		Store:         n.st,
 		Transport:     n.net.Transport(n.addr),
@@ -79,7 +88,7 @@ func (n *node) config() Config {
 		Discover:      func(context.Context) ([]string, error) { return n.all.get(), nil },
 		BatchRows:     50,
 		RelayDelay:    2 * time.Millisecond,
-		Heartbeat:     50 * time.Millisecond,
+		Heartbeat:     heartbeat,
 		RetryMin:      5 * time.Millisecond,
 		RetryMax:      40 * time.Millisecond,
 		DiscoverEvery: every,
@@ -95,7 +104,7 @@ func (n *node) config() Config {
 // start opens the store and the replica.
 func (n *node) start() {
 	n.t.Helper()
-	st, err := store.Open(context.Background(), store.Options{Dir: n.dir, Migrations: n.migr, ReadConns: 2})
+	st, err := store.Open(context.Background(), store.Options{Dir: n.dir, Migrations: n.migr, ReadConns: 2, Clock: n.clock})
 	if err != nil {
 		n.t.Fatalf("open %s: %v", n.addr, err)
 	}
@@ -517,6 +526,68 @@ func TestRestart(t *testing.T) {
 	requireSame(t, a, b)
 	if !strings.Contains(b.dump(), "while-down-119") {
 		t.Fatal("b did not catch up")
+	}
+}
+
+// A transaction that takes longer to collect and to apply than a
+// connection may stay silent must still arrive.
+func TestLargeTransactionReachesNodeThatWasAway(t *testing.T) {
+	nodes := cluster(t, 2)
+	a, b := nodes[0], nodes[1]
+	settle(t, a, b)
+	a.stop()
+	b.stop()
+	a.heartbeat, b.heartbeat = 10*time.Millisecond, 10*time.Millisecond
+	a.start()
+	a.exec(`INSERT INTO users(id)
+		WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 5000)
+		SELECT 'u' || i FROM c`)
+	b.start()
+	// With a heartbeat this short a session can end for other reasons
+	// too, and settle does not wait for nodes that are not connected.
+	// The race detector slows SQLite down many times, hence the long
+	// limit.
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		peers, err := b.st.Peers(context.Background())
+		if err == nil && len(peers) > 0 && peers[0].Cursor >= a.st.Seq() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the rows did not arrive\n%s\n%s", a.log(), b.log())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	settle(t, a, b)
+	requireSame(t, a, b)
+	if !strings.Contains(b.dump(), "u5000") {
+		t.Fatalf("b did not get the rows\n%s", b.log())
+	}
+}
+
+// A batch that a node refuses must stay unread: its position is not
+// stored, so the rows are read again once the reason is gone.
+func TestRefusedBatchIsNotSkipped(t *testing.T) {
+	nodes := cluster(t, 2)
+	a, b := nodes[0], nodes[1]
+	settle(t, a, b)
+	a.stop()
+	a.clock = hlc.New(func() time.Time { return time.Now().Add(time.Hour) })
+	a.start()
+	connected(t, a, b)
+	a.exec(`INSERT INTO users(id) VALUES('from-the-future')`)
+	waitFor(t, "b to refuse the row", func() bool { return strings.Contains(b.log(), "too far in the future") })
+	peers, err := b.st.Peers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range peers {
+		if p.Site == a.st.SiteID() && p.Cursor >= a.st.Seq() {
+			t.Fatalf("b stored position %d for a, which is at %d, without holding the row", p.Cursor, a.st.Seq())
+		}
+	}
+	if strings.Contains(b.dump(), "from-the-future") {
+		t.Fatal("b took a row it should refuse")
 	}
 }
 

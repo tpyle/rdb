@@ -558,9 +558,9 @@ func (r *Replica) session(ctx context.Context, u *upstream) error {
 			cancel()
 		}
 	}()
+	in := patient{conn: conn, timeout: 4 * r.cfg.Heartbeat}
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(4 * r.cfg.Heartbeat))
-		typ, payload, err := readFrame(conn)
+		typ, payload, err := readFrame(in)
 		if err != nil {
 			return err
 		}
@@ -578,12 +578,18 @@ func (r *Replica) session(ctx context.Context, u *upstream) error {
 			if m.Head {
 				up.Base = m.Upto
 			}
-			pending = mergeUpdates(pending, up)
+			// A position is only kept for later while no rows came
+			// with it. If applying rows fails, their position must
+			// not be stored, or the rows would be skipped for good.
+			merged := mergeUpdates(pending, up)
+			pending = nil
 			if len(b.Rows) > 0 || time.Since(lastFlush) > flushEvery {
-				if _, err := r.st.Apply(sctx, b, *pending); err != nil {
+				if _, err := r.st.Apply(sctx, b, *merged); err != nil {
 					return err
 				}
-				pending, lastFlush = nil, time.Now()
+				lastFlush = time.Now()
+			} else {
+				pending = merged
 			}
 			if recovering && m.Head {
 				// Everything the sender holds has arrived,
@@ -731,8 +737,21 @@ func (r *Replica) serve(conn net.Conn) error {
 		_ = conn.Close()
 	}()
 	var lastSent time.Time
+	// Once the reader has subscribed, writes have no deadline: a reader
+	// that is busy applying a large batch does not take frames off the
+	// connection for a while, and that must not end the session. A
+	// reader that is gone is noticed by its confirmations, which stop
+	// arriving.
+	var wmu sync.Mutex
+	subscribed := false
 	write := func(typ byte, payload []byte) error {
-		_ = conn.SetWriteDeadline(time.Now().Add(4 * r.cfg.Heartbeat))
+		wmu.Lock()
+		defer wmu.Unlock()
+		deadline := time.Time{}
+		if !subscribed {
+			deadline = time.Now().Add(4 * r.cfg.Heartbeat)
+		}
+		_ = conn.SetWriteDeadline(deadline)
 		lastSent = time.Now()
 		return writeFrame(conn, typ, payload)
 	}
@@ -792,9 +811,9 @@ func (r *Replica) serve(conn net.Conn) error {
 	// Confirmations arrive on their own goroutine.
 	go func() {
 		defer stop()
+		in := patient{conn: conn, timeout: 4 * r.cfg.Heartbeat}
 		for {
-			_ = conn.SetReadDeadline(time.Now().Add(4 * r.cfg.Heartbeat))
-			typ, payload, err := readFrame(conn)
+			typ, payload, err := readFrame(in)
 			if err != nil || typ != frameAck {
 				return
 			}
@@ -814,6 +833,31 @@ func (r *Replica) serve(conn net.Conn) error {
 			d.wake()
 			r.notify()
 			r.mu.Unlock()
+		}
+	}()
+
+	wmu.Lock()
+	subscribed = true
+	wmu.Unlock()
+
+	// The heartbeat runs beside the sending loop, because collecting a
+	// large batch can take longer than the reader waits for a frame.
+	go func() {
+		tick := time.NewTicker(r.cfg.Heartbeat)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+			case <-sctx.Done():
+				return
+			}
+			wmu.Lock()
+			idle := time.Since(lastSent) >= r.cfg.Heartbeat
+			wmu.Unlock()
+			if idle && write(framePing, encodePing(0)) != nil {
+				stop()
+				return
+			}
 		}
 	}()
 
@@ -878,13 +922,6 @@ func (r *Replica) serve(conn net.Conn) error {
 		cancel()
 		if sctx.Err() != nil || errors.Is(err, store.ErrClosed) {
 			return nil
-		}
-		// Confirmations end the wait early, so the heartbeat goes by
-		// the time since the last frame, not by the wait timing out.
-		if time.Since(lastSent) >= r.cfg.Heartbeat {
-			if err := write(framePing, encodePing(echoed)); err != nil {
-				return err
-			}
 		}
 	}
 }

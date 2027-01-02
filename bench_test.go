@@ -173,3 +173,26 @@ func BenchmarkReplicate(b *testing.B) {
 		b.Fatalf("%d of %d rows arrived, %v", n, b.N, err)
 	}
 }
+
+// BenchmarkCatchUp measures a node that was away reading b.N rows which
+// were written in one transaction.
+func BenchmarkCatchUp(b *testing.B) {
+	c := rdbtest.NewCluster(b, 2, rdb.WithMigrations(rdb.Migration{Version: 1, SQL: benchSchema}))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	if err := c.Settle(ctx); err != nil {
+		b.Fatal(err)
+	}
+	c.Stop(1)
+	fill(b, c.Nodes[0].DB(), b.N)
+	b.ResetTimer()
+	c.Start(1)
+	if err := c.Settle(ctx); err != nil {
+		b.Fatal(err)
+	}
+	b.StopTimer()
+	var n int
+	if err := c.Nodes[1].DB().QueryRow(`SELECT count(*) FROM items`).Scan(&n); err != nil || n != b.N {
+		b.Fatalf("%d of %d rows arrived, %v", n, b.N, err)
+	}
+}

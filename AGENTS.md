@@ -110,6 +110,12 @@ CGO=1 ./go.sh go test -race ./...          # the race detector needs cgo
 
 ### Constraint repair (in `Apply`)
 
+- `PRAGMA defer_foreign_keys = ON` is only run for batches that touch a
+  table with a foreign key on either side. Any flag pragma expires every
+  cached statement on the connection, so the next use of each statement,
+  local writes included, is compiled again (tens of microseconds with
+  the triggers).
+
 - Unique clash: the row created first (creation stamp, ties by key)
   keeps the value, the other row is removed.
 - Child of a missing parent: the foreign key's `ON DELETE` action; rows
@@ -151,6 +157,15 @@ CGO=1 ./go.sh go test -race ./...          # the race detector needs cgo
   peer to the head; senders then send its own later writes back. Lost
   writes are always a suffix of the commits, and the cursors fall back
   with them, which is why reading on from the stored cursors is enough.
+- Connection timeouts: the sender pings from its own goroutine, because
+  collecting a large batch can take longer than the reader waits. Sender
+  writes have no deadline after the subscribe frame; a reader busy
+  applying does not read, and a dead reader is noticed when its
+  confirmations stop. Reads use a deadline per read call (`patient`), so
+  a large frame on a slow link gets through as long as data arrives.
+- A reader stores a position only together with the rows it came with,
+  or later if it came with no rows. A position must never be stored
+  after applying its rows failed; the rows would be skipped for good.
 - `WaitSynced` uses a generation counter: it forces a discovery round and
   a connection attempt to every peer, then waits for each connected
   upstream to echo the generation (sent in acks, returned in pings once

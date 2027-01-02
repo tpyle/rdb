@@ -215,9 +215,14 @@ func (a *applier) run(b *change.Batch, checkAll bool) (err error) {
 		}
 	}()
 	// Foreign keys are checked at commit, so that rows may arrive in any
-	// order within the batch.
-	if err := wc.run(a.ctx, "PRAGMA defer_foreign_keys = ON"); err != nil {
-		return err
+	// order within the batch. The statement makes SQLite compile every
+	// cached statement of the connection again, local writes included,
+	// so it is left out when no table of the batch has a foreign key on
+	// either side.
+	if a.hasForeignKeys() {
+		if err := wc.run(a.ctx, "PRAGMA defer_foreign_keys = ON"); err != nil {
+			return err
+		}
 	}
 	// Repairs are local writes and must be newer than what they react to.
 	s.clock.Observe(hlc.Timestamp(a.maxH))
@@ -260,6 +265,17 @@ func (a *applier) run(b *change.Batch, checkAll bool) (err error) {
 		return err
 	}
 	return wc.run(a.ctx, "COMMIT")
+}
+
+// hasForeignKeys reports whether a table of the batch refers to another
+// table or is referred to.
+func (a *applier) hasForeignKeys() bool {
+	for i := range a.maps {
+		if t := a.maps[i].t; len(t.FKs) > 0 || len(t.refs) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // localStamp returns the stamp of a write made by this transaction.
