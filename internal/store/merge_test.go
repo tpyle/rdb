@@ -589,3 +589,26 @@ func TestRowDeletedEverywhereCanComeBack(t *testing.T) {
 		t.Fatalf("floors %d %d, want 4", b.Floor(), c.Floor())
 	}
 }
+
+// Putting foreign key checks off to the commit makes SQLite compile every
+// cached statement again, so a batch only does it after a foreign key
+// failed.
+func TestForeignKeyChecksArePutOffOnlyWhenNeeded(t *testing.T) {
+	a, b := newNode(t), newNode(t)
+	a.exec(t, `INSERT INTO users(id) VALUES('u1')`)
+	a.exec(t, `INSERT INTO posts VALUES('p1', 'u1', 't')`)
+	a.exec(t, `UPDATE posts SET title = 'new' WHERE id = 'p1'`)
+	syncAll(t, a, b)
+	requireSame(t, a, b)
+	if b.fkRetries != 0 {
+		t.Fatalf("an ordinary batch ran %d times with checks put off", b.fkRetries)
+	}
+	a.exec(t, `DELETE FROM users WHERE id = 'u1'`)
+	b.exec(t, `INSERT INTO posts VALUES('p2', 'u1', 'orphan')`)
+	pull(t, a, b, 1000)
+	if a.fkRetries == 0 {
+		t.Fatal("a child of a deleted parent was merged without putting the checks off")
+	}
+	syncAll(t, a, b)
+	requireSame(t, a, b)
+}

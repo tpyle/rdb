@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"strconv"
 	"strings"
 )
 
@@ -41,13 +42,47 @@ func (t *Table) Where(prefix string) string {
 	return strings.Join(parts, " AND ")
 }
 
-// EnsureClock creates the clock table of t, or adds the columns for data
-// columns it does not cover yet. It reports whether it created the table.
+// EnsureClock creates the clock table and the change log of t, or adds
+// the clock columns for data columns that have none yet. It reports
+// whether it created the clock table.
 func EnsureClock(ctx context.Context, q Querier, t *Table) (created bool, err error) {
 	have, err := q.Query(ctx, `SELECT name FROM pragma_table_info(?)`, t.Clock())
 	if err != nil {
 		return false, err
 	}
+	created = len(have) == 0
+	if err := ensureClock(ctx, q, t, have); err != nil {
+		return false, err
+	}
+	logged, err := q.Query(ctx, `SELECT name FROM pragma_table_info(?)`, t.Log())
+	if err != nil || len(logged) > 0 {
+		return created, err
+	}
+	var b strings.Builder
+	b.WriteString("CREATE TABLE " + Quote(t.Log()) + "(v INTEGER NOT NULL, ")
+	for _, name := range t.PK {
+		b.WriteString(Quote(name) + " " + t.Column(name).Type + " NOT NULL, ")
+	}
+	b.WriteString("PRIMARY KEY(v, " + list("", t.PK) + ")) STRICT, WITHOUT ROWID")
+	if err := q.Exec(ctx, b.String()); err != nil {
+		return false, err
+	}
+	// A clock table that is older than its log lists its changes itself,
+	// and may still have the index that the log replaces.
+	if err := q.Exec(ctx, "DROP INDEX IF EXISTS "+Quote(t.Clock()+"_v")); err != nil {
+		return false, err
+	}
+	return created, q.Exec(ctx, LogFromClock(t), 0)
+}
+
+// LogFromClock returns a statement that adds to the change log of t the
+// entries of all clock rows with a sequence number above its one
+// parameter.
+func LogFromClock(t *Table) string {
+	return "INSERT OR IGNORE INTO " + Quote(t.Log()) + " SELECT __v, " + list("", t.PK) + " FROM " + Quote(t.Clock()) + " WHERE __v > ?"
+}
+
+func ensureClock(ctx context.Context, q Querier, t *Table, have [][]any) error {
 	clock := Quote(t.Clock())
 	if len(have) == 0 {
 		var b strings.Builder
@@ -61,10 +96,7 @@ func EnsureClock(ctx context.Context, q Querier, t *Table) (created bool, err er
 			b.WriteString(clockColumns(c) + ", ")
 		}
 		b.WriteString("PRIMARY KEY(" + list("", t.PK) + ")) STRICT, WITHOUT ROWID")
-		if err := q.Exec(ctx, b.String()); err != nil {
-			return false, err
-		}
-		return true, q.Exec(ctx, "CREATE INDEX "+Quote(t.Clock()+"_v")+" ON "+clock+"(__v)")
+		return q.Exec(ctx, b.String())
 	}
 	known := make(map[string]bool, len(have))
 	for _, r := range have {
@@ -76,11 +108,11 @@ func EnsureClock(ctx context.Context, q Querier, t *Table) (created bool, err er
 		}
 		for _, def := range strings.Split(clockColumns(c), ", ") {
 			if err := q.Exec(ctx, "ALTER TABLE "+clock+" ADD COLUMN "+def); err != nil {
-				return false, err
+				return err
 			}
 		}
 	}
-	return false, nil
+	return nil
 }
 
 // Backfill brings the clock table of t in line with rows that were added
@@ -114,9 +146,14 @@ func (t *Table) keyExpr(ref string) string {
 //
 //	rdb_hlc()       timestamp of the current transaction
 //	rdb_seq()       sequence number of the current transaction
+//	rdb_mark(n, key...)
+//	                the same, and notes that the row with that key of
+//	                table number n changed, for the change log
 //	rdb_floor()     an even number at least as great as the causal length
 //	                of every deleted row whose clock row was dropped
 //	rdb_applying()  1 while changes from another node are being applied
+//	rdb_skip(n)     1 while the statement at hand writes table number n and
+//	                its clock row is written by the caller instead
 //	rdb_key(...)    encoding of a primary key, for the counter table
 //	rdb_merge(table, column, old, new)
 //	                result of the column's merge function
@@ -126,7 +163,12 @@ func (t *Table) keyExpr(ref string) string {
 //
 // Statements inside a trigger cannot qualify table names, so the triggers
 // rely on no temporary table shadowing a table of the main database.
-func Triggers(t *Table) []string {
+//
+// idx is the number of the table that rdb_skip and rdb_mark are called
+// with.
+func Triggers(t *Table, idx int) []string {
+	skip := "rdb_skip(" + strconv.Itoa(idx) + ")"
+	mark := func(ref string) string { return "rdb_mark(" + strconv.Itoa(idx) + ", " + list(ref, t.PK) + ")" }
 	clock := Quote(t.Clock())
 	name := func(kind string) string { return Quote(t.Name + "__rdb_" + kind) }
 	on := " ON main." + Quote(t.Name)
@@ -143,12 +185,12 @@ func Triggers(t *Table) []string {
 		sets.WriteString(", " + h + " = excluded.__h, " + s + " = 1, " + v + " = excluded.__v")
 	}
 	stampNew := "INSERT INTO " + clock + "(" + list("", t.PK) + ", __cl, __h, __s, __v" + cols.String() + ") VALUES(" +
-		list("NEW.", t.PK) + ", rdb_floor() + 1, rdb_hlc(), 1, rdb_seq()" + vals.String() + ") ON CONFLICT DO UPDATE SET " +
+		list("NEW.", t.PK) + ", rdb_floor() + 1, rdb_hlc(), 1, " + mark("NEW.") + vals.String() + ") ON CONFLICT DO UPDATE SET " +
 		"__cl = __cl + 1 - __cl % 2, " +
 		"__h = CASE WHEN __cl % 2 = 0 THEN excluded.__h ELSE __h END, " +
 		"__s = CASE WHEN __cl % 2 = 0 THEN 1 ELSE __s END, " +
 		"__v = excluded.__v" + sets.String() + ";"
-	stampOld := "UPDATE " + clock + " SET __cl = __cl + __cl % 2, __h = rdb_hlc(), __s = 1, __v = rdb_seq() WHERE " +
+	stampOld := "UPDATE " + clock + " SET __cl = __cl + __cl % 2, __h = rdb_hlc(), __s = 1, __v = " + mark("OLD.") + " WHERE " +
 		t.match("", "OLD.") + ";"
 
 	counters := make([]string, 0, len(t.Counters))
@@ -166,9 +208,9 @@ func Triggers(t *Table) []string {
 	}
 
 	out := []string{
-		"CREATE TEMP TRIGGER " + name("ins") + " AFTER INSERT" + on + " BEGIN " + stampNew + " END",
+		"CREATE TEMP TRIGGER " + name("ins") + " AFTER INSERT" + on + " WHEN NOT " + skip + " BEGIN " + stampNew + " END",
 	}
-	del := "CREATE TEMP TRIGGER " + name("del") + " AFTER DELETE" + on + " BEGIN " + stampOld
+	del := "CREATE TEMP TRIGGER " + name("del") + " AFTER DELETE" + on + " WHEN NOT " + skip + " BEGIN " + stampOld
 	if len(counters) > 0 {
 		del += dropCounts
 		out = append(out, "CREATE TEMP TRIGGER "+name("cins")+" AFTER INSERT"+on+" WHEN NOT rdb_applying() BEGIN "+
@@ -189,7 +231,7 @@ func Triggers(t *Table) []string {
 			set.WriteString(", " + v + " = CASE WHEN " + diff + " THEN rdb_seq() ELSE " + v + " END")
 		}
 		out = append(out, "CREATE TEMP TRIGGER "+name("upd")+" AFTER UPDATE"+on+" WHEN "+samePK+
-			" AND ("+strings.Join(changed, " OR ")+") BEGIN UPDATE "+clock+" SET __v = rdb_seq()"+set.String()+
+			" AND ("+strings.Join(changed, " OR ")+") AND NOT "+skip+" BEGIN UPDATE "+clock+" SET __v = "+mark("NEW.")+set.String()+
 			" WHERE "+t.match("", "NEW.")+"; END")
 	}
 	for _, c := range counters {

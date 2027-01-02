@@ -43,6 +43,9 @@ var (
 	ErrMigration    = errors.New("store: applied migrations differ from the ones given")
 )
 
+// extractConns is the number of read connections kept for Extract.
+const extractConns = 2
+
 // seqChunk is how many sequence numbers are reserved on disk at a time.
 // After a restart numbering continues past the reservation, so a number is
 // never used twice even though most transactions do not store it.
@@ -98,9 +101,23 @@ type Store struct {
 	txSeq    uint64
 	txH      hlc.Timestamp
 	applying bool
+	// pend lists the rows changed by the current transaction, done
+	// those of the transactions committed since the connection was
+	// taken. See changelog.go.
+	pend, done []touch
+	// fkRetries counts the batches that had to run again with foreign
+	// key checks put off to the commit.
+	fkRetries int
+	// skip is the number of the table whose triggers stay quiet for the
+	// statement at hand, or -1.
+	skip int
 
 	readers chan *conn
 	nread   int
+	// extractors are read connections for Extract alone. Extract waits
+	// for the write connection while it holds one, which must not keep
+	// the callers' queries from getting a connection.
+	extractors chan *conn
 
 	// seq is the sequence number of the last committed write transaction.
 	seq atomic.Uint64
@@ -108,6 +125,17 @@ type Store struct {
 	// every deleted row whose clock row this node, or a node it has read
 	// from, has dropped. New rows start above it.
 	floor atomic.Uint64
+
+	// logMu guards the list of recent changes. tail holds, in order, the
+	// entries of every committed change after sequence number tailFrom;
+	// its first flushedN entries are in the log tables as well. Only the
+	// holder of the write connection changes these fields.
+	logMu    sync.Mutex
+	tail     []touch
+	tailFrom uint64
+	flushedN int
+	// flushAt and keepFlushed are the limits described in changelog.go.
+	flushAt, keepFlushed int
 
 	mu      sync.Mutex
 	changed chan struct{} // closed and replaced when seq advances
@@ -194,6 +222,10 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		recovered: make(map[change.SiteID]bool),
 		fullSync:  opts.FullSync,
 		siteOrd:   make(map[change.SiteID]int64),
+		skip:      -1,
+
+		flushAt:     defaultFlushAt,
+		keepFlushed: defaultKeepFlushed,
 	}
 	if s.clock == nil {
 		s.clock = hlc.New(nil)
@@ -211,6 +243,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		return nil, err
 	}
 	s.seq.Store(s.last)
+	s.tailFrom = s.last
 
 	s.nread = opts.ReadConns
 	if s.nread <= 0 {
@@ -225,6 +258,15 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 			return nil, err
 		}
 		s.readers <- rc
+	}
+	s.extractors = make(chan *conn, extractConns)
+	for i := 0; i < extractConns; i++ {
+		rc, err := openConn(rdrv, dsn(path, true, opts.FullSync))
+		if err != nil {
+			_ = s.Close()
+			return nil, err
+		}
+		s.extractors <- rc
 	}
 	return s, nil
 }
@@ -242,6 +284,17 @@ func (s *Store) writeDriver() *sqlite.Driver {
 		s.stamp()
 		return int64(s.txSeq), nil
 	})
+	fn("rdb_mark", -1, func(args []driver.Value) (driver.Value, error) {
+		s.stamp()
+		if n, ok := args[0].(int64); ok && n >= 0 && int(n) < len(s.order) {
+			pk := make([]any, len(args)-1)
+			for i, a := range args[1:] {
+				pk[i] = copyValue(a)
+			}
+			s.pend = append(s.pend, touch{v: s.txSeq, t: s.order[n], pk: pk})
+		}
+		return int64(s.txSeq), nil
+	})
 	fn("rdb_hlc", 0, func([]driver.Value) (driver.Value, error) {
 		s.stamp()
 		return int64(s.txH), nil
@@ -251,6 +304,12 @@ func (s *Store) writeDriver() *sqlite.Driver {
 	})
 	fn("rdb_applying", 0, func([]driver.Value) (driver.Value, error) {
 		if s.applying {
+			return int64(1), nil
+		}
+		return int64(0), nil
+	})
+	fn("rdb_skip", 1, func(args []driver.Value) (driver.Value, error) {
+		if n, _ := args[0].(int64); s.skip >= 0 && n == int64(s.skip) {
 			return int64(1), nil
 		}
 		return int64(0), nil
@@ -285,9 +344,14 @@ func (s *Store) writeDriver() *sqlite.Driver {
 				s.last = s.txSeq
 				s.txSeq = 0
 			}
+			s.done = append(s.done, s.pend...)
+			s.pend = s.pend[:0]
 			return 0
 		})
-		c.RegisterRollbackHook(func() { s.txSeq = 0 })
+		c.RegisterRollbackHook(func() {
+			s.txSeq = 0
+			s.pend = s.pend[:0]
+		})
 		return nil
 	})
 	return drv
@@ -467,6 +531,7 @@ func (s *Store) lock(ctx context.Context) error {
 	// commit nor a rollback, and would leave its number and timestamp
 	// behind for the next write.
 	s.txSeq = 0
+	s.pend = s.pend[:0]
 	return nil
 }
 
@@ -475,8 +540,21 @@ func (s *Store) lock(ctx context.Context) error {
 // the connection.
 func (s *Store) unlock(before uint64) {
 	last := s.last
+	if len(s.done) > 0 {
+		// The entries must be listed before their sequence number is
+		// announced, see recent.
+		s.logMu.Lock()
+		s.tail = append(s.tail, s.done...)
+		s.logMu.Unlock()
+		clear(s.done)
+		s.done = s.done[:0]
+	}
 	if last != before {
 		s.seq.Store(last)
+	}
+	if len(s.tail)-s.flushedN >= s.flushAt {
+		// If this fails the entries stay in memory for the next try.
+		_ = s.flushLog(context.Background())
 	}
 	<-s.wsem
 	if last != before {
@@ -499,10 +577,15 @@ func (s *Store) reserve(ctx context.Context) error {
 
 // reader takes a read connection from the pool.
 func (s *Store) reader(ctx context.Context) (*conn, error) {
+	return take(ctx, s.readers)
+}
+
+// take takes a connection from a pool.
+func take(ctx context.Context, pool chan *conn) (*conn, error) {
 	select {
-	case c := <-s.readers:
+	case c := <-pool:
 		if c.closed {
-			s.readers <- c
+			pool <- c
 			return nil, ErrClosed
 		}
 		return c, nil
@@ -759,7 +842,12 @@ func (s *Store) Close() error {
 	s.mu.Unlock()
 
 	s.wsem <- struct{}{}
-	err := s.markClean()
+	// Without its last entries the change log is restored from the
+	// clock tables at the next start, as after a crash.
+	err := s.flushLog(context.Background())
+	if err == nil {
+		err = s.markClean()
+	}
 	err = errors.Join(err, s.wc.close())
 	<-s.wsem
 
@@ -771,6 +859,15 @@ func (s *Store) Close() error {
 			defer func() { s.readers <- c }()
 		case <-timeout:
 			return errors.Join(err, errors.New("store: result sets or read transactions were still open at close"))
+		}
+	}
+	for i := 0; i < extractConns && s.extractors != nil; i++ {
+		select {
+		case c := <-s.extractors:
+			_ = c.close()
+			defer func() { s.extractors <- c }()
+		case <-timeout:
+			return errors.Join(err, errors.New("store: changes were still being read at close"))
 		}
 	}
 	return err

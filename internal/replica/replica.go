@@ -995,5 +995,10 @@ func (r *Replica) Clean(ctx context.Context) error {
 			r.cfg.Logf("rdb: dropped the records of %d deleted rows", n)
 		}
 	}
+	// The change log keeps an entry for every change; only the last one
+	// of each row is still of use.
+	if _, err := r.st.CompactLog(ctx); err != nil {
+		return err
+	}
 	return r.st.SaveAcks(ctx)
 }

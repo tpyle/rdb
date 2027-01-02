@@ -62,13 +62,15 @@ Measured on one machine against plain SQLite set up the same way
 
 | Operation | SQLite | rdb |
 |---|---|---|
-| Insert one row | 15 µs | 23 µs |
-| Insert, 100 rows per transaction | 3.2 µs per row | 5.4 µs per row |
-| Update one row | 11 µs | 16 µs |
-| Read one row by key | 5.3 µs | 3.3 µs |
+| Insert one row | 15 µs | 19 µs |
+| Insert, 100 rows per transaction | 3.7 µs per row | 5.4 µs per row |
+| Update one row | 14 µs | 17 µs |
+| Read one row by key | 5.6 µs | 2.2 µs |
 
-Writes cost about one and a half times as much, because every change is
-also recorded for the other instances. Reads cost nothing extra.
+Writes cost a quarter to a half more, because every change is also
+recorded for the other instances. Reads cost nothing extra. Between two
+instances in one process about 90,000 rows per second arrive on the
+other side.
 
 ## Documentation
 

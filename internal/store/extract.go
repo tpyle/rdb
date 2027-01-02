@@ -108,8 +108,10 @@ type exRow struct {
 }
 
 // extractSQL returns the query for clock rows joined with their data,
-// with cond as the WHERE clause over the clock table k.
-func (t *table) extractSQL(cond string) string {
+// with cond as the WHERE clause over the clock table k. With fromLog set
+// the rows are those that the change log l lists as their last change, in
+// the order of the log.
+func (t *table) extractSQL(fromLog bool, cond string) string {
 	var b strings.Builder
 	b.WriteString("SELECT ")
 	for _, c := range t.PK {
@@ -119,7 +121,18 @@ func (t *table) extractSQL(cond string) string {
 	for _, c := range t.Data {
 		b.WriteString(", k." + schema.Quote(c+"__h") + ", k." + schema.Quote(c+"__s") + ", k." + schema.Quote(c+"__v") + ", t." + schema.Quote(c))
 	}
-	b.WriteString(" FROM " + schema.Quote(t.Clock()) + " k LEFT JOIN " + schema.Quote(t.Name) + " t ON ")
+	b.WriteString(" FROM ")
+	if fromLog {
+		// CROSS JOIN keeps SQLite from reordering: the log is walked
+		// in order and the clock row looked up by key.
+		b.WriteString(schema.Quote(t.Log()) + " l CROSS JOIN " + schema.Quote(t.Clock()) + " k ON k.__v = l.v")
+		for _, c := range t.PK {
+			b.WriteString(" AND k." + schema.Quote(c) + " = l." + schema.Quote(c))
+		}
+	} else {
+		b.WriteString(schema.Quote(t.Clock()) + " k")
+	}
+	b.WriteString(" LEFT JOIN " + schema.Quote(t.Name) + " t ON ")
 	for i, c := range t.PK {
 		if i > 0 {
 			b.WriteString(" AND ")
@@ -161,67 +174,49 @@ func (s *Store) Extract(ctx context.Context, since, base uint64, limit int, f Fi
 	if base > since {
 		base = since
 	}
-	// Everything up to hi is committed and therefore visible to the read
-	// transaction started below.
-	hi := s.seq.Load()
+	c, err := take(ctx, s.extractors)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { s.extractors <- c }()
+	// Statements run with a context that cannot be cancelled, for which
+	// the SQLite driver starts no goroutine; ctx is checked in between.
+	live := ctx
+	ctx = context.WithoutCancel(ctx)
+
+	// The read transaction must see exactly the transactions up to hi.
+	// If it saw a later one, a row changed by it would be left out of
+	// this batch as too new, yet the batch would count as complete up
+	// to hi, and the row's earlier changes would never be sent. So the
+	// transaction starts while no write can commit.
+	if err := s.lock(live); err != nil {
+		return nil, err
+	}
+	hi, from, cut, recent, inMemory := s.recent(since, limit)
+	err = c.run(ctx, "BEGIN")
+	if err == nil {
+		defer func() { _ = c.run(context.Background(), "ROLLBACK") }()
+		// The transaction begins with its first read.
+		_, err = c.all(ctx, `SELECT 1 FROM __rdb_meta WHERE k = 'site'`)
+	}
+	<-s.wsem
+	if err != nil {
+		return nil, err
+	}
 	if since > hi {
 		return nil, ErrCursorAhead
 	}
-	c, err := s.reader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { s.readers <- c }()
-	if err := c.run(ctx, "BEGIN"); err != nil {
-		return nil, err
-	}
-	defer func() { _ = c.run(context.Background(), "ROLLBACK") }()
-
-	fetch := func(upto uint64, max int) ([][]*exRow, error) {
-		lists := make([][]*exRow, len(s.order))
-		for i, t := range s.order {
-			raw, err := c.all(ctx, t.extractSQL("k.__v > ? AND k.__v <= ? ORDER BY k.__v LIMIT ?"), since, upto, max)
-			if err != nil {
-				return nil, err
-			}
-			for _, r := range raw {
-				lists[i] = append(lists[i], s.scan(t, r))
-			}
-		}
-		return lists, nil
-	}
-	lists, err := fetch(hi, limit+1)
-	if err != nil {
-		return nil, err
-	}
-	// A list that hit the limit is complete only below its last sequence
-	// number.
-	cut := hi
-	for _, l := range lists {
-		if len(l) > limit && l[limit].v-1 < cut {
-			cut = l[limit].v - 1
-		}
-	}
-	if cut <= since && cut < hi {
-		// The next transaction alone exceeds the limit; take it whole.
-		cut = 0
-		for _, l := range lists {
-			if len(l) > 0 && (cut == 0 || l[0].v < cut) {
-				cut = l[0].v
-			}
-		}
-		if lists, err = fetch(cut, -1); err != nil {
-			return nil, err
-		}
-	}
 
 	var rows []*exRow
-	for _, l := range lists {
-		for _, r := range l {
-			if r.v <= cut {
-				rows = append(rows, r)
-			}
-		}
+	if inMemory {
+		rows, err = s.rowsOf(live, ctx, c, recent, since, cut)
+	} else {
+		// The log tables are complete up to from, which the entries in
+		// memory start after.
+		rows, cut, err = s.rowsFromLog(live, ctx, c, since, from, limit)
+	}
+	if err != nil {
+		return nil, err
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].v < rows[j].v })
 
@@ -254,7 +249,102 @@ func (s *Store) Extract(ctx context.Context, since, base uint64, limit int, f Fi
 			return nil, err
 		}
 	}
-	return out, nil
+	return out, live.Err()
+}
+
+// rowsOf reads the rows that entries name, each once, if their last
+// change lies after since and not after cut.
+func (s *Store) rowsOf(live, ctx context.Context, c *conn, entries []touch, since, cut uint64) ([]*exRow, error) {
+	var rows []*exRow
+	var seen map[string]bool
+	args := make([]any, 0, 8)
+	for i := range entries {
+		e := &entries[i]
+		if i%256 == 255 {
+			if err := live.Err(); err != nil {
+				return nil, err
+			}
+		}
+		// A row that changed several times is listed several times,
+		// mostly in a row.
+		if i > 0 && entries[i-1].t == e.t && equalKeys(entries[i-1].pk, e.pk) {
+			continue
+		}
+		if len(entries) > 1 {
+			if seen == nil {
+				seen = make(map[string]bool, len(entries))
+			}
+			key := rowKey(e.t, e.pk)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		args = append(append(args[:0], e.pk...), since, cut)
+		raw, err := c.all(ctx, e.t.sqlOne, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range raw {
+			rows = append(rows, s.scan(e.t, r))
+		}
+	}
+	return rows, nil
+}
+
+// rowsFromLog reads from the log tables the rows whose last change lies
+// after since and not after upto, about limit of them, and returns the
+// sequence number they reach.
+func (s *Store) rowsFromLog(live, ctx context.Context, c *conn, since, upto uint64, limit int) ([]*exRow, uint64, error) {
+	fetch := func(upto uint64, max int) ([][]*exRow, error) {
+		lists := make([][]*exRow, len(s.order))
+		for i, t := range s.order {
+			if err := live.Err(); err != nil {
+				return nil, err
+			}
+			raw, err := c.all(ctx, t.sqlFromLog, since, upto, max)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range raw {
+				lists[i] = append(lists[i], s.scan(t, r))
+			}
+		}
+		return lists, nil
+	}
+	lists, err := fetch(upto, limit+1)
+	if err != nil {
+		return nil, 0, err
+	}
+	// A list that hit the limit is complete only below its last sequence
+	// number.
+	cut := upto
+	for _, l := range lists {
+		if len(l) > limit && l[limit].v-1 < cut {
+			cut = l[limit].v - 1
+		}
+	}
+	if cut <= since && cut < upto {
+		// The next transaction alone exceeds the limit; take it whole.
+		cut = 0
+		for _, l := range lists {
+			if len(l) > 0 && (cut == 0 || l[0].v < cut) {
+				cut = l[0].v
+			}
+		}
+		if lists, err = fetch(cut, -1); err != nil {
+			return nil, 0, err
+		}
+	}
+	var rows []*exRow
+	for _, l := range lists {
+		for _, r := range l {
+			if r.v <= cut {
+				rows = append(rows, r)
+			}
+		}
+	}
+	return rows, cut, nil
 }
 
 // rowKey identifies a row within a batch.
@@ -286,7 +376,7 @@ func (s *Store) withParents(ctx context.Context, c *conn, rows []*exRow, cut uin
 			for _, pc := range fk.ParentCols {
 				conds = append(conds, "t."+schema.Quote(pc)+" = ?")
 			}
-			raw, err := c.all(ctx, parent.extractSQL(strings.Join(conds, " AND ")+" AND k.__v > ?"), append(vals, cut)...)
+			raw, err := c.all(ctx, parent.extractSQL(false, strings.Join(conds, " AND ")+" AND k.__v > ?"), append(vals, cut)...)
 			if err != nil {
 				return nil, err
 			}

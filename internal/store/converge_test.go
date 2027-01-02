@@ -52,6 +52,13 @@ func converge(t *testing.T, seed int64) {
 			Mergers:   map[string]map[string]MergeFunc{"notes": {"body": union}},
 		})
 	}
+	// Some nodes keep next to nothing of their change list in memory,
+	// so that both ways of reading it are covered.
+	for _, n := range nodes {
+		if rng.Intn(2) == 0 {
+			smallLog(n, 1+rng.Intn(6), rng.Intn(4))
+		}
+	}
 	pick := func(prefix string, n int) string { return fmt.Sprintf("%s%d", prefix, rng.Intn(n)) }
 	maybe := func(v any) any {
 		if rng.Intn(4) == 0 {
@@ -131,6 +138,11 @@ func converge(t *testing.T, seed int64) {
 			if src == n {
 				continue
 			}
+			if rng.Intn(8) == 0 {
+				if _, err := src.CompactLog(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if rng.Intn(3) == 0 {
 				pullOnce(t, n, src, 1+rng.Intn(5))
 			} else {
@@ -140,6 +152,9 @@ func converge(t *testing.T, seed int64) {
 	}
 	syncAll(t, nodes...)
 	requireSame(t, nodes...)
+	for _, n := range nodes {
+		requireLogComplete(t, n)
+	}
 }
 
 // pullOnce merges a single batch from src into dst.

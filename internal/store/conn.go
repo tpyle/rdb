@@ -16,6 +16,8 @@ const stmtCacheSize = 256
 const (
 	codeReadOnly   = 8
 	codeConstraint = 19
+	// codeForeignKey is the extended code of a failed foreign key.
+	codeForeignKey = codeConstraint | 3<<8
 )
 
 // coder is implemented by the errors of the SQLite driver.
@@ -34,6 +36,18 @@ func IsReadOnly(err error) bool { return hasCode(err, codeReadOnly) }
 
 // IsConstraint reports whether err is a constraint violation.
 func IsConstraint(err error) bool { return hasCode(err, codeConstraint) }
+
+// isForeignKey reports whether err is a foreign key violation.
+func isForeignKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	var c coder
+	if errors.As(err, &c) && c.Code() == codeForeignKey {
+		return true
+	}
+	return strings.Contains(err.Error(), "FOREIGN KEY constraint failed")
+}
 
 // conn is a raw SQLite connection with a cache of prepared statements. It
 // is not safe for concurrent use.
@@ -225,6 +239,32 @@ func (c *conn) all(ctx context.Context, sql string, args ...any) ([][]any, error
 		return nil, err
 	}
 	return buffer(rows)
+}
+
+// first runs a query and stores its first row in dest, which must have
+// one element per column. It reports whether there was a row. Byte slices
+// are copied.
+func (c *conn) first(ctx context.Context, sql string, args []driver.NamedValue, dest []driver.Value) (bool, error) {
+	rows, err := c.query(ctx, sql, args)
+	if err != nil {
+		return false, err
+	}
+	err = rows.Next(dest)
+	if err == nil {
+		for i, v := range dest {
+			if b, ok := v.([]byte); ok {
+				dest[i] = append([]byte{}, b...)
+			}
+		}
+	}
+	cerr := rows.Close()
+	if err == io.EOF {
+		return false, cerr
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, cerr
 }
 
 // buffer reads rows to the end and closes them.

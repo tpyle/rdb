@@ -29,7 +29,7 @@ are shared with it on purpose.
 | `internal/hlc/` | Hybrid logical clock (48-bit ms, 16-bit counter), injectable time |
 | `internal/change/` | Wire types (`Row`, `Cell`, `Stamp`, `Batch`) and binary codec, fuzzed |
 | `internal/schema/` | Introspection, validation, clock tables, capture triggers |
-| `internal/store/` | One node's database: connections, statement routing, migrations, extract, apply (merge + constraint repair), peer positions, tombstone cleanup, crash recovery |
+| `internal/store/` | One node's database: connections, statement routing, migrations, change log (`changelog.go`), extract, apply (merge + constraint repair), peer positions, tombstone cleanup, crash recovery |
 | `internal/replica/` | Connections between nodes: reader and sender sessions, discovery loop, `WaitSynced`, housekeeping; wire frames in `wire.go` |
 | `internal/transport/` | TCP/TLS transport and the in-memory network |
 | `examples/` | `single`, `mesh`, `conflicts`, `counter`, `service` (HTTP, Dockerfile, compose) |
@@ -82,13 +82,36 @@ CGO=1 ./go.sh go test -race ./...          # the race detector needs cgo
 - Each replicated table `T` has a clock table `T__rdb_clock` with one
   row per data row: the key, `__cl` (causal length: odd alive, even
   deleted), the row's creation stamp `__h`/`__s`, the sequence number of
-  its last change `__v` (indexed), and per data column `c__h`, `c__s`,
-  `c__v`. Site numbers are local: 0 is the zero site (rows from
+  its last change `__v`, and per data column `c__h`, `c__s`, `c__v`. Site numbers are local: 0 is the zero site (rows from
   migrations), 1 is this node, others are assigned in `__rdb_sites`.
 - TEMP triggers on the write connection fill the clock rows, calling Go
-  SQL functions `rdb_hlc()`, `rdb_seq()`, `rdb_applying()`, `rdb_floor()`,
-  `rdb_key()`, `rdb_merge()`. They are off while remote changes are
-  applied. `recursive_triggers` is on so that `INSERT OR REPLACE` counts
+  SQL functions `rdb_hlc()`, `rdb_seq()`, `rdb_mark()`, `rdb_skip()`,
+  `rdb_applying()`, `rdb_floor()`, `rdb_key()`, `rdb_merge()`. The counter
+  and merge triggers are off while remote changes are applied. The
+  triggers that stamp clock rows stay on, so that repairs and foreign key
+  actions are recorded as local writes; `Apply` skips them only for the
+  one statement that writes the row it is merging (`execQuiet`,
+  `rdb_skip(table number)`), and then writes that clock row itself. A
+  table with a foreign key to itself is never skipped, because such a
+  statement can change other rows of the same table.
+- Change log (`changelog.go`): "which rows changed after sequence number
+  n" has no index on `__v`. An index cost two extra page writes per
+  commit, which made a single-row update about twice as slow as plain
+  SQLite. Instead `rdb_mark()` notes each changed row in memory. The
+  list is appended to per-table log tables `T__rdb_log(v, key)` in one
+  transaction per 2048 entries (in `unlock`) and at close. `Extract`
+  serves readers that are close behind from memory and others from the
+  log tables, never both in one call. A log entry counts only if the
+  clock row still has that `__v`; `CompactLog` (run by housekeeping)
+  deletes the rest. After an unclean stop the missing entries are
+  restored by scanning the clock tables (`rebuildLog`).
+- `Extract` starts its read transaction while it holds the write lock
+  for a moment, so the transaction sees exactly the commits up to the
+  sequence number the batch is cut at. Without that a row changed by a
+  commit in between is left out as too new while the batch still counts
+  as complete, and the row's earlier changes are never sent. `Extract`
+  has its own two read connections so that waiting for the write lock
+  cannot starve callers' queries. `recursive_triggers` is on so that `INSERT OR REPLACE` counts
   as delete plus insert.
 - One wide clock row per data row was chosen by benchmark: a clock row
   per cell cost about 4x on writes, this costs about 1.5x.
@@ -110,11 +133,19 @@ CGO=1 ./go.sh go test -race ./...          # the race detector needs cgo
 
 ### Constraint repair (in `Apply`)
 
-- `PRAGMA defer_foreign_keys = ON` is only run for batches that touch a
-  table with a foreign key on either side. Any flag pragma expires every
-  cached statement on the connection, so the next use of each statement,
-  local writes included, is compiled again (tens of microseconds with
-  the triggers).
+- `PRAGMA defer_foreign_keys = ON` expires every cached statement on the
+  connection (any flag pragma does), so the next use of each statement,
+  local writes included, is compiled again: tens of microseconds with
+  the triggers. A batch therefore runs first with immediate foreign key
+  checks; only if one fails is it rolled back and run again with the
+  checks deferred, and a third time checking every row if the commit
+  still fails. `repairable` decides whether a constraint error is
+  repaired in place or ends the run.
+- Statements for merging are built once per table (`prepareSQL`) or
+  cached per set of columns (`adoptSQL`, `cellSQL`). Statements in
+  `Apply` and `Extract` run with a context that cannot be cancelled,
+  because the SQLite driver starts a goroutine per statement otherwise;
+  the caller's context is checked between rows.
 
 - Unique clash: the row created first (creation stamp, ties by key)
   keeps the value, the other row is removed.
@@ -195,6 +226,10 @@ Recorded because the plan document describes an earlier design:
 - Merge-function columns only move one way.
 - Tombstone cleanup assumes a full mesh: a node only drops tombstones
   that every node it knows has confirmed.
+- A transaction keeps about a hundred bytes in memory per row it
+  changes until its change log entries are written, and is sent to other
+  nodes as one batch.
+- The first open after an unclean stop scans every clock table.
 - Restoring an old copy of a directory under a running cluster can bring
   back rows whose tombstones were already dropped. The wiki tells users
   to start such a node empty instead.
@@ -210,6 +245,9 @@ Recorded because the plan document describes an earlier design:
   Wait with `settle`/`waitFor`, never with fixed sleeps.
 - Test helpers that share state with replica goroutines need locks; the
   race detector is part of CI.
+- `smallLog` in the store tests makes a node write its change log after
+  a few entries, which is the only way small tests reach the log tables.
+  The convergence test does that for half of its nodes.
 - When a test covers a bug in replication, check that it fails without
   the fix. Several bugs here only showed with concurrent writers.
 

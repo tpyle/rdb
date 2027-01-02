@@ -247,7 +247,7 @@ func (n *node) clockDump(t testing.TB) string {
 	t.Helper()
 	var lines []string
 	for _, tb := range n.order {
-		rows := n.query(t, tb.extractSQL("1"))
+		rows := n.query(t, tb.extractSQL(false, "1"))
 		for _, raw := range rows {
 			for i, v := range raw {
 				if s, ok := v.(string); ok && i < len(tb.PK) && tb.Column(tb.PK[i]).Type == "BLOB" {

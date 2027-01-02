@@ -282,7 +282,7 @@ func TestTriggersAreValidSQL(t *testing.T) {
 		if _, err := EnsureClock(ctx, d, tb); err != nil {
 			t.Fatal(err)
 		}
-		stmts := Triggers(tb)
+		stmts := Triggers(tb, 0)
 		if len(stmts) < 3 {
 			t.Fatalf("%s: only %d triggers", name, len(stmts))
 		}
@@ -295,13 +295,13 @@ func TestTriggersAreValidSQL(t *testing.T) {
 			}
 		}
 	}
-	all := strings.Join(Triggers(tables["users"]), "\n")
+	all := strings.Join(Triggers(tables["users"], 0), "\n")
 	for _, want := range []string{"rdb_hlc()", "rdb_seq()", "rdb_applying()", "rdb_floor()", "rdb_merge(", "__rdb_counter"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("the users triggers do not use %s", want)
 		}
 	}
-	if strings.Contains(strings.Join(Triggers(tables["pairs"]), "\n"), "rdb_merge(") {
+	if strings.Contains(strings.Join(Triggers(tables["pairs"], 0), "\n"), "rdb_merge(") {
 		t.Error("a table without merged columns calls rdb_merge")
 	}
 }

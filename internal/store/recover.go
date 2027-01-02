@@ -44,6 +44,12 @@ func (s *Store) startRecovery(ctx context.Context, fresh bool, meta map[string]a
 	clean, _ := meta["clean"].(int64)
 	unclean := !fresh && clean != 1
 	if unclean {
+		// The entries of the change log that were only in memory are
+		// gone as well.
+		logged, _ := meta["logged"].(int64)
+		if err := s.rebuildLog(ctx, uint64(logged)); err != nil {
+			return err
+		}
 		limit, err := s.lastOwnWrite(ctx)
 		if err != nil {
 			return err

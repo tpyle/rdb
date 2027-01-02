@@ -12,6 +12,13 @@
 //	c__h, c__s    timestamp and site of the last write to column c
 //	c__v          local sequence number of the last change to column c
 //
+// A second table, the change log, lists which rows changed in which
+// transaction: one row per changed row with the sequence number and the
+// key. It answers "what changed after sequence number n" without an index
+// on the clock table, which every write would have to update. The store
+// appends to it in batches rather than with every write, and an entry
+// counts only while the clock row still carries its sequence number.
+//
 // Sites are stored as small integers that index the sites table: 0 is the
 // zero site (data from migrations) and 1 is the local node.
 package schema
@@ -26,6 +33,8 @@ import (
 const (
 	// ClockSuffix is appended to a table's name to name its clock table.
 	ClockSuffix = "__rdb_clock"
+	// LogSuffix is appended to a table's name to name its change log.
+	LogSuffix = "__rdb_log"
 	// CounterTable holds the per-site totals of counter columns.
 	CounterTable = "__rdb_counter"
 	// SiteZero and SiteLocal are the fixed site numbers.
@@ -99,6 +108,9 @@ func (t *Table) Column(name string) *Column {
 
 // Clock returns the name of the table's clock table.
 func (t *Table) Clock() string { return t.Name + ClockSuffix }
+
+// Log returns the name of the table's change log.
+func (t *Table) Log() string { return t.Name + LogSuffix }
 
 // Quote returns name as a quoted SQL identifier.
 func Quote(name string) string {

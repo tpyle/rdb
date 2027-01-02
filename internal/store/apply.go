@@ -3,6 +3,8 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -72,7 +74,7 @@ type ApplyResult struct {
 // break a unique index, a foreign key or another constraint are repaired
 // by local writes, which replicate like any other write.
 func (s *Store) Apply(ctx context.Context, b *change.Batch, from PeerUpdate) (ApplyResult, error) {
-	a := &applier{s: s, ctx: ctx, from: from}
+	a := &applier{s: s, ctx: context.WithoutCancel(ctx), live: ctx, from: from}
 	if err := a.prepare(b); err != nil {
 		return ApplyResult{}, err
 	}
@@ -85,8 +87,20 @@ func (s *Store) Apply(ctx context.Context, b *change.Batch, from PeerUpdate) (Ap
 		err = s.ensureSites(ctx, a.sites)
 	}
 	if err == nil {
+		// Most batches keep every foreign key intact at every step, so
+		// the first run checks them as each statement runs. If one
+		// fails, the batch runs again with the checks put off to the
+		// commit, so that rows may arrive in any order and the repairs
+		// can deal with what stays broken.
+		a.deferred = !a.hasForeignKeys()
 		err = a.run(b, false)
-		if err != nil && strings.Contains(err.Error(), "FOREIGN KEY") {
+		if !a.deferred && isForeignKey(err) {
+			s.fkRetries++
+			a.reset()
+			a.deferred = true
+			err = a.run(b, false)
+		}
+		if isForeignKey(err) {
 			// A foreign key was still broken at commit. Run again and
 			// check every foreign key of every table.
 			a.reset()
@@ -107,9 +121,24 @@ func (s *Store) Apply(ctx context.Context, b *change.Batch, from PeerUpdate) (Ap
 
 // applier holds the state of one Apply call.
 type applier struct {
-	s    *Store
+	s *Store
+	// ctx is the context statements run with. It cannot be cancelled:
+	// for one that can, the SQLite driver starts a goroutine per
+	// statement. live is the caller's context, checked between rows.
 	ctx  context.Context
+	live context.Context
 	from PeerUpdate
+
+	// deferred is set when foreign keys are checked at commit rather
+	// than by each statement. While it is not set, a foreign key that
+	// fails ends the run.
+	deferred bool
+
+	// Scratch space, reused from row to row.
+	nv   []driver.NamedValue
+	dest []driver.Value
+	key  []byte
+	lc   clockRow
 
 	// maps[i] translates table i of the batch.
 	maps  []tableMap
@@ -198,6 +227,13 @@ func (a *applier) prepare(b *change.Batch) error {
 
 func (a *applier) reset() {
 	a.changed, a.conflicts, a.touched = 0, nil, nil
+	a.nv = a.nv[:0]
+}
+
+// repairable reports whether err is a constraint failure that the caller
+// should repair rather than pass on.
+func (a *applier) repairable(err error) bool {
+	return IsConstraint(err) && (a.deferred || !isForeignKey(err))
 }
 
 // run applies the batch in one transaction.
@@ -214,12 +250,10 @@ func (a *applier) run(b *change.Batch, checkAll bool) (err error) {
 			_ = wc.run(context.Background(), "ROLLBACK")
 		}
 	}()
-	// Foreign keys are checked at commit, so that rows may arrive in any
-	// order within the batch. The statement makes SQLite compile every
-	// cached statement of the connection again, local writes included,
-	// so it is left out when no table of the batch has a foreign key on
-	// either side.
-	if a.hasForeignKeys() {
+	// This statement makes SQLite compile every cached statement of the
+	// connection again, local writes included, which is why it only runs
+	// when a batch needs it.
+	if a.deferred && a.hasForeignKeys() {
 		if err := wc.run(a.ctx, "PRAGMA defer_foreign_keys = ON"); err != nil {
 			return err
 		}
@@ -227,12 +261,20 @@ func (a *applier) run(b *change.Batch, checkAll bool) (err error) {
 	// Repairs are local writes and must be newer than what they react to.
 	s.clock.Observe(hlc.Timestamp(a.maxH))
 
-	a.pending = make(map[string]bool, len(b.Rows))
+	// Only rows of tables with a unique index can clash with each other.
+	a.pending = map[string]bool{}
 	for i := range b.Rows {
-		a.pending[rowKey(a.maps[b.Rows[i].Table].t, b.Rows[i].PK)] = true
+		if t := a.maps[b.Rows[i].Table].t; len(t.Uniques) > 0 {
+			a.pending[rowKey(t, b.Rows[i].PK)] = true
+		}
 	}
 	var later []*change.Row
 	for i := range b.Rows {
+		if i%64 == 0 {
+			if err := a.live.Err(); err != nil {
+				return err
+			}
+		}
 		r := &b.Rows[i]
 		wait, err := a.row(r, true)
 		if err != nil {
@@ -242,7 +284,9 @@ func (a *applier) run(b *change.Batch, checkAll bool) (err error) {
 			later = append(later, r)
 			continue
 		}
-		delete(a.pending, rowKey(a.maps[r.Table].t, r.PK))
+		if t := a.maps[r.Table].t; len(t.Uniques) > 0 {
+			delete(a.pending, rowKey(t, r.PK))
+		}
 	}
 	a.pending = nil
 	for _, r := range later {
@@ -304,46 +348,91 @@ type clockRow struct {
 	cells  []change.Stamp
 }
 
-func (a *applier) readClock(t *table, pk []any) (*clockRow, error) {
-	var b strings.Builder
-	b.WriteString("SELECT __cl, __h, __s")
-	for _, c := range t.Data {
-		b.WriteString(", " + schema.Quote(c+"__h") + ", " + schema.Quote(c+"__s"))
+// bind appends arguments for the next statement.
+func (a *applier) bind(vals ...any) {
+	for _, v := range vals {
+		switch x := v.(type) {
+		case uint64:
+			v = int64(x)
+		case int:
+			v = int64(x)
+		}
+		a.nv = append(a.nv, driver.NamedValue{Ordinal: len(a.nv) + 1, Value: v})
 	}
-	b.WriteString(" FROM " + schema.Quote(t.Clock()) + " WHERE " + t.Where(""))
-	raw, err := a.s.wc.all(a.ctx, b.String(), pk...)
-	if err != nil {
-		return nil, err
+}
+
+// exec runs a statement with the bound arguments.
+func (a *applier) exec(sql string) error {
+	_, err := a.s.wc.exec(a.ctx, sql, a.nv)
+	a.nv = a.nv[:0]
+	return err
+}
+
+// execQuiet runs a statement that writes table t with the triggers of t
+// skipped: the caller writes the clock row itself. Triggers of other
+// tables, which foreign key actions may fire, run as usual.
+func (a *applier) execQuiet(t *table, sql string) error {
+	if !t.selfRef {
+		a.s.skip = t.idx
 	}
-	lc := &clockRow{cells: make([]change.Stamp, len(t.Data))}
-	if len(raw) == 0 {
-		return lc, nil
+	err := a.exec(sql)
+	a.s.skip = -1
+	return err
+}
+
+// first runs a query with the bound arguments and stores its first row
+// in dest.
+func (a *applier) first(sql string, dest []driver.Value) (bool, error) {
+	ok, err := a.s.wc.first(a.ctx, sql, a.nv, dest)
+	a.nv = a.nv[:0]
+	return ok, err
+}
+
+// scratch returns a buffer for a result row of n columns.
+func (a *applier) scratch(n int) []driver.Value {
+	if cap(a.dest) < n {
+		a.dest = make([]driver.Value, n)
 	}
-	r := raw[0]
+	return a.dest[:n]
+}
+
+// readClock loads the clock row of a row into lc.
+func (a *applier) readClock(t *table, pk []any, lc *clockRow) error {
+	lc.exists, lc.cl, lc.stamp = false, 0, change.Stamp{}
+	if cap(lc.cells) < len(t.Data) {
+		lc.cells = make([]change.Stamp, len(t.Data))
+	}
+	lc.cells = lc.cells[:len(t.Data)]
+	clear(lc.cells)
+	r := a.scratch(3 + 2*len(t.Data))
+	a.bind(pk...)
+	ok, err := a.first(t.sqlClock, r)
+	if err != nil || !ok {
+		return err
+	}
 	lc.exists = true
 	lc.cl = uint64(r[0].(int64))
 	lc.stamp = change.Stamp{H: uint64(r[1].(int64)), Site: a.s.siteByOrd(r[2].(int64))}
 	for i := range t.Data {
 		lc.cells[i] = change.Stamp{H: uint64(r[3+2*i].(int64)), Site: a.s.siteByOrd(r[4+2*i].(int64))}
 	}
-	return lc, nil
+	return nil
 }
 
 // readRow returns the values of the data columns of a row, or nil if the
 // row does not exist.
 func (a *applier) readRow(t *table, pk []any) ([]any, error) {
-	cols := "1"
-	if len(t.Data) > 0 {
-		cols = quoteList(t.Data)
-	}
-	raw, err := a.s.wc.all(a.ctx, "SELECT "+cols+" FROM "+schema.Quote(t.Name)+" WHERE "+t.Where(""), pk...)
-	if err != nil || len(raw) == 0 {
+	r := a.scratch(max(len(t.Data), 1))
+	a.bind(pk...)
+	ok, err := a.first(t.sqlRow, r)
+	if err != nil || !ok {
 		return nil, err
 	}
-	if len(t.Data) == 0 {
-		return []any{}, nil
+	out := make([]any, len(t.Data))
+	for i := range out {
+		out[i] = r[i]
 	}
-	return raw[0], nil
+	return out, nil
 }
 
 func quoteList(names []string) string {
@@ -360,8 +449,8 @@ func quoteList(names []string) string {
 func (a *applier) row(r *change.Row, mayWait bool) (wait bool, err error) {
 	m := &a.maps[r.Table]
 	t := m.t
-	lc, err := a.readClock(t, r.PK)
-	if err != nil {
+	lc := &a.lc
+	if err := a.readClock(t, r.PK, lc); err != nil {
 		return false, err
 	}
 	switch {
@@ -375,10 +464,12 @@ func (a *applier) row(r *change.Row, mayWait bool) (wait bool, err error) {
 	}
 	// Same causal length: the row is in the same state on both sides.
 	if r.Compare(lc.stamp) > 0 {
-		if err := a.s.wc.run(a.ctx, "UPDATE "+schema.Quote(t.Clock())+" SET __h = ?, __s = ?, __v = ? WHERE "+t.Where(""),
-			append([]any{r.H, a.ord(r.Site), a.seq()}, r.PK...)...); err != nil {
+		a.bind(r.H, a.ord(r.Site), a.seq())
+		a.bind(r.PK...)
+		if err := a.exec(t.sqlStamp); err != nil {
 			return false, err
 		}
+		a.s.note(t, r.PK)
 		lc.stamp = r.Stamp
 		a.changed++
 	}
@@ -392,35 +483,44 @@ func (a *applier) row(r *change.Row, mayWait bool) (wait bool, err error) {
 // incarnation of it.
 func (a *applier) adopt(m *tableMap, r *change.Row, lc *clockRow, mayWait bool) (bool, error) {
 	t := m.t
-	vals := make(map[int]any, len(r.Cells))
-	for i := range r.Cells {
-		vals[m.cols[r.Cells[i].Col]] = r.Cells[i].Val
+	// A row exists here only if its clock row says it is alive. Read
+	// that before looking at other rows, which reuses lc.
+	had := lc.exists && lc.cl%2 == 1
+	lost := ""
+	if len(t.Uniques) > 0 {
+		vals := make(map[int]any, len(r.Cells))
+		for i := range r.Cells {
+			vals[m.cols[r.Cells[i].Col]] = r.Cells[i].Val
+		}
+		var wait bool
+		var err error
+		lost, wait, err = a.resolveUnique(t, r.PK, vals, r.Stamp, mayWait)
+		if err != nil || wait {
+			return wait, err
+		}
 	}
-	lost, wait, err := a.resolveUnique(t, r.PK, vals, r.Stamp, mayWait)
-	if err != nil || wait {
-		return wait, err
-	}
-	old, err := a.readRow(t, r.PK)
-	if err != nil {
-		return false, err
-	}
-	if old != nil {
-		if err := a.deleteRow(t, r.PK, old); err != nil {
+	if had {
+		old, err := a.readRow(t, r.PK)
+		if err != nil {
 			return false, err
+		}
+		if old != nil {
+			if err := a.deleteRow(t, r.PK, old, true); err != nil {
+				return false, err
+			}
 		}
 	}
 	a.changed++
+	st := a.adoptStmts(m, r)
 	if lost == "" {
-		cols := append([]string{}, t.PK...)
-		args := append([]any{}, r.PK...)
+		a.bind(r.PK...)
 		for i := range r.Cells {
-			cols = append(cols, t.Data[m.cols[r.Cells[i].Col]])
-			args = append(args, r.Cells[i].Val)
+			a.bind(r.Cells[i].Val)
 		}
-		err := a.s.wc.run(a.ctx, "INSERT INTO "+schema.Quote(t.Name)+"("+quoteList(cols)+") VALUES("+placeholders(len(cols))+")", args...)
+		err := a.execQuiet(t, st.data)
 		switch {
 		case err == nil:
-		case IsConstraint(err):
+		case a.repairable(err):
 			lost = err.Error()
 		default:
 			return false, err
@@ -444,22 +544,19 @@ func (a *applier) adopt(m *tableMap, r *change.Row, lc *clockRow, mayWait bool) 
 		return false, a.writeSentinel(t, r.PK, r.CL+1, a.localStamp())
 	}
 
-	// The insert fired the triggers, which stamped the row as a local
-	// write. Replace that by the stamps that came with the row.
+	// The clock row takes the stamps that came with the row. Where the
+	// triggers ran (see execQuiet), this replaces what they wrote.
 	seq := a.seq()
-	cols := append([]string{}, t.PK...)
-	args := append([]any{}, r.PK...)
-	cols = append(cols, "__cl", "__h", "__s", "__v")
-	args = append(args, r.CL, r.H, a.ord(r.Site), seq)
+	a.bind(r.PK...)
+	a.bind(r.CL, r.H, a.ord(r.Site), seq)
 	for i := range r.Cells {
 		c := &r.Cells[i]
-		name := t.Data[m.cols[c.Col]]
-		cols = append(cols, name+"__h", name+"__s", name+"__v")
-		args = append(args, c.H, a.ord(c.Site), seq)
+		a.bind(c.H, a.ord(c.Site), seq)
 	}
-	if err := a.s.wc.run(a.ctx, "INSERT OR REPLACE INTO "+schema.Quote(t.Clock())+"("+quoteList(cols)+") VALUES("+placeholders(len(cols))+")", args...); err != nil {
+	if err := a.exec(st.clock); err != nil {
 		return false, err
 	}
+	a.s.note(t, r.PK)
 	for i := range r.Cells {
 		c := &r.Cells[i]
 		if t.counters[m.cols[c.Col]] {
@@ -474,19 +571,53 @@ func (a *applier) adopt(m *tableMap, r *change.Row, lc *clockRow, mayWait bool) 
 	return false, nil
 }
 
+// maxStmts bounds the statements kept per table for the column sets that
+// changes arrive with.
+const maxStmts = 128
+
+// adoptStmts returns the statements that insert r and its clock row.
+func (a *applier) adoptStmts(m *tableMap, r *change.Row) adoptStmts {
+	t := m.t
+	a.key = a.key[:0]
+	for i := range r.Cells {
+		a.key = binary.AppendUvarint(a.key, uint64(m.cols[r.Cells[i].Col]))
+	}
+	if st, ok := t.adoptSQL[string(a.key)]; ok {
+		return st
+	}
+	cols := append([]string{}, t.PK...)
+	clock := append(append([]string{}, t.PK...), "__cl", "__h", "__s", "__v")
+	for i := range r.Cells {
+		name := t.Data[m.cols[r.Cells[i].Col]]
+		cols = append(cols, name)
+		clock = append(clock, name+"__h", name+"__s", name+"__v")
+	}
+	st := adoptStmts{
+		data:  "INSERT INTO " + schema.Quote(t.Name) + "(" + quoteList(cols) + ") VALUES(" + placeholders(len(cols)) + ")",
+		clock: "INSERT OR REPLACE INTO " + schema.Quote(t.Clock()) + "(" + quoteList(clock) + ") VALUES(" + placeholders(len(clock)) + ")",
+	}
+	if len(t.adoptSQL) >= maxStmts {
+		clear(t.adoptSQL)
+	}
+	t.adoptSQL[string(a.key)] = st
+	return st
+}
+
 func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?, ", n), ", ")
 }
 
 // bury records that a row is deleted and removes its data.
 func (a *applier) bury(t *table, r *change.Row, lc *clockRow) error {
-	old, err := a.readRow(t, r.PK)
-	if err != nil {
-		return err
-	}
-	if old != nil {
-		if err := a.deleteRow(t, r.PK, old); err != nil {
+	if lc.exists && lc.cl%2 == 1 {
+		old, err := a.readRow(t, r.PK)
+		if err != nil {
 			return err
+		}
+		if old != nil {
+			if err := a.deleteRow(t, r.PK, old, true); err != nil {
+				return err
+			}
 		}
 	}
 	a.changed++
@@ -496,10 +627,10 @@ func (a *applier) bury(t *table, r *change.Row, lc *clockRow) error {
 // writeSentinel sets the causal length and the stamp of a row's clock
 // row, creating it if needed.
 func (a *applier) writeSentinel(t *table, pk []any, cl uint64, st change.Stamp) error {
-	cols := append(append([]string{}, t.PK...), "__cl", "__h", "__s", "__v")
-	args := append(append([]any{}, pk...), cl, st.H, a.ord(st.Site), a.seq())
-	return a.s.wc.run(a.ctx, "INSERT INTO "+schema.Quote(t.Clock())+"("+quoteList(cols)+") VALUES("+placeholders(len(cols))+
-		") ON CONFLICT DO UPDATE SET __cl = excluded.__cl, __h = excluded.__h, __s = excluded.__s, __v = excluded.__v", args...)
+	a.bind(pk...)
+	a.bind(cl, st.H, a.ord(st.Site), a.seq())
+	a.s.note(t, pk)
+	return a.exec(t.sqlSentinel)
 }
 
 // cells merges the cells of a row that exists on both sides.
@@ -610,24 +741,49 @@ func (a *applier) cells(m *tableMap, r *change.Row, lc *clockRow, mayWait bool) 
 		}
 	}
 
-	var set, clockSet []string
-	var args, clockArgs []any
-	seq := a.seq()
-	fk := false
+	// The statements depend on which columns won and whether their
+	// values change.
+	a.key = a.key[:0]
 	for _, w := range wins {
-		name := t.Data[w.idx]
-		if !w.sameValue {
-			set = append(set, schema.Quote(name)+" = ?")
-			args = append(args, w.val)
-			fk = fk || t.fkCols[w.idx]
+		n := uint64(w.idx) << 1
+		if w.sameValue {
+			n |= 1
 		}
-		clockSet = append(clockSet, schema.Quote(name+"__h")+" = ?", schema.Quote(name+"__s")+" = ?", schema.Quote(name+"__v")+" = ?")
-		clockArgs = append(clockArgs, w.stamp.H, a.ord(w.stamp.Site), seq)
+		a.key = binary.AppendUvarint(a.key, n)
 	}
+	st, ok := t.cellSQL[string(a.key)]
+	if !ok {
+		var set, clockSet []string
+		for _, w := range wins {
+			name := t.Data[w.idx]
+			if !w.sameValue {
+				set = append(set, schema.Quote(name)+" = ?")
+			}
+			clockSet = append(clockSet, schema.Quote(name+"__h")+" = ?", schema.Quote(name+"__s")+" = ?", schema.Quote(name+"__v")+" = ?")
+		}
+		if len(set) > 0 {
+			st.data = "UPDATE " + schema.Quote(t.Name) + " SET " + strings.Join(set, ", ") + " WHERE " + t.Where("")
+		}
+		st.clock = "UPDATE " + schema.Quote(t.Clock()) + " SET __v = ?, " + strings.Join(clockSet, ", ") + " WHERE " + t.Where("")
+		if len(t.cellSQL) >= maxStmts {
+			clear(t.cellSQL)
+		}
+		t.cellSQL[string(a.key)] = st
+	}
+
+	seq := a.seq()
 	a.changed++
-	if len(set) > 0 {
-		err := a.s.wc.run(a.ctx, "UPDATE "+schema.Quote(t.Name)+" SET "+strings.Join(set, ", ")+" WHERE "+t.Where(""), append(args, r.PK...)...)
-		if IsConstraint(err) {
+	fk := false
+	if st.data != "" {
+		for _, w := range wins {
+			if !w.sameValue {
+				a.bind(w.val)
+				fk = fk || t.fkCols[w.idx]
+			}
+		}
+		a.bind(r.PK...)
+		err := a.execQuiet(t, st.data)
+		if a.repairable(err) {
 			return false, a.removeRow(t, r.PK, KindConstraint, err.Error())
 		}
 		if err != nil {
@@ -641,10 +797,15 @@ func (a *applier) cells(m *tableMap, r *change.Row, lc *clockRow, mayWait bool) 
 			}
 		}
 	}
-	if err := a.s.wc.run(a.ctx, "UPDATE "+schema.Quote(t.Clock())+" SET __v = ?, "+strings.Join(clockSet, ", ")+" WHERE "+t.Where(""),
-		append(append([]any{seq}, clockArgs...), r.PK...)...); err != nil {
+	a.bind(seq)
+	for _, w := range wins {
+		a.bind(w.stamp.H, a.ord(w.stamp.Site), seq)
+	}
+	a.bind(r.PK...)
+	if err := a.exec(st.clock); err != nil {
 		return false, err
 	}
+	a.s.note(t, r.PK)
 	if fk {
 		a.touched = append(a.touched, touchedRow{t, r.PK})
 	}
@@ -716,8 +877,8 @@ func (a *applier) resolveUnique(t *table, pk []any, vals map[int]any, created ch
 			if mayWait && a.pending[rowKey(t, other)] {
 				return "", true, nil
 			}
-			oc, err := a.readClock(t, other)
-			if err != nil {
+			var oc clockRow
+			if err := a.readClock(t, other, &oc); err != nil {
 				return "", false, err
 			}
 			detail := fmt.Sprintf("another row has the same value for %s", strings.Join(u.Cols, ", "))
@@ -759,13 +920,14 @@ func (a *applier) removeRow(t *table, pk []any, kind, detail string) error {
 	if err := a.conflict(t, pk, kind, detail, row); err != nil {
 		return err
 	}
-	return a.deleteRow(t, pk, vals)
+	return a.deleteRow(t, pk, vals, false)
 }
 
 // deleteRow deletes a row whose data column values are vals. Children
 // that would block the delete are removed first, as conflicts; SQLite
-// carries out the other foreign key actions itself.
-func (a *applier) deleteRow(t *table, pk []any, vals []any) error {
+// carries out the other foreign key actions itself. With quiet set the
+// caller writes the row's clock row, so the triggers of t are skipped.
+func (a *applier) deleteRow(t *table, pk []any, vals []any, quiet bool) error {
 	for _, ref := range t.refs {
 		if !restricts(ref.fk) {
 			continue
@@ -799,7 +961,23 @@ func (a *applier) deleteRow(t *table, pk []any, vals []any) error {
 			}
 		}
 	}
-	return a.s.wc.run(a.ctx, "DELETE FROM "+schema.Quote(t.Name)+" WHERE "+t.Where(""), pk...)
+	if !quiet || t.selfRef {
+		a.bind(pk...)
+		return a.exec(t.sqlDelete)
+	}
+	if t.hasCounters {
+		// The trigger that is skipped would have done this.
+		key, err := change.EncodeKey(pk)
+		if err != nil {
+			return err
+		}
+		a.bind(t.Name, key)
+		if err := a.exec(`DELETE FROM ` + schema.CounterTable + ` WHERE tbl = ? AND key = ?`); err != nil {
+			return err
+		}
+	}
+	a.bind(pk...)
+	return a.execQuiet(t, t.sqlDelete)
 }
 
 func equalKeys(a, b []any) bool {
@@ -867,7 +1045,7 @@ func (a *applier) checkParents(t *table, pk []any) error {
 			row[t.Data[k]] = v
 		}
 		err = a.s.wc.run(a.ctx, "UPDATE "+schema.Quote(t.Name)+" SET "+strings.Join(set, ", ")+" WHERE "+t.Where(""), pk...)
-		if IsConstraint(err) {
+		if a.repairable(err) {
 			return a.removeRow(t, pk, KindForeignKey, detail)
 		}
 		if err != nil {

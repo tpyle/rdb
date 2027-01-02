@@ -27,6 +27,61 @@ type table struct {
 	uniqueCols []bool
 	// fkCols marks the data columns that take part in a foreign key.
 	fkCols []bool
+	// idx is the table's position in Store.order, which the triggers
+	// pass to rdb_skip.
+	idx int
+	// selfRef is set when a foreign key of the table points at the table
+	// itself. A statement on such a table can change other rows of it
+	// through a foreign key action, so its triggers are never skipped.
+	selfRef bool
+	// hasCounters is set when the table has a counter column.
+	hasCounters bool
+
+	// Statements for merging, see prepareSQL. The maps are only used by
+	// the holder of the write connection.
+	sqlClock, sqlRow, sqlDelete, sqlSentinel, sqlStamp string
+	// sqlLog adds an entry to the change log. sqlFromLog reads the rows
+	// that the log lists for a range of sequence numbers, sqlOne a row
+	// by key if its last change lies in a range.
+	sqlLog, sqlFromLog, sqlOne string
+	adoptSQL                   map[string]adoptStmts
+	cellSQL                    map[string]cellStmts
+}
+
+// adoptStmts insert a row and its clock row for one set of columns.
+type adoptStmts struct{ data, clock string }
+
+// cellStmts update columns of a row and their stamps.
+type cellStmts struct{ data, clock string }
+
+// prepareSQL builds the statements that do not depend on the columns a
+// change carries.
+func (t *table) prepareSQL() {
+	var b strings.Builder
+	b.WriteString("SELECT __cl, __h, __s")
+	for _, c := range t.Data {
+		b.WriteString(", " + schema.Quote(c+"__h") + ", " + schema.Quote(c+"__s"))
+	}
+	b.WriteString(" FROM " + schema.Quote(t.Clock()) + " WHERE " + t.Where(""))
+	t.sqlClock = b.String()
+
+	cols := "1"
+	if len(t.Data) > 0 {
+		cols = quoteList(t.Data)
+	}
+	t.sqlRow = "SELECT " + cols + " FROM " + schema.Quote(t.Name) + " WHERE " + t.Where("")
+	t.sqlDelete = "DELETE FROM " + schema.Quote(t.Name) + " WHERE " + t.Where("")
+	t.sqlSentinel = "INSERT INTO " + schema.Quote(t.Clock()) + "(" + quoteList(t.PK) + ", __cl, __h, __s, __v) VALUES(" +
+		placeholders(len(t.PK)+4) + ") ON CONFLICT DO UPDATE SET __cl = excluded.__cl, __h = excluded.__h, __s = excluded.__s, __v = excluded.__v"
+	t.sqlStamp = "UPDATE " + schema.Quote(t.Clock()) + " SET __h = ?, __s = ?, __v = ? WHERE " + t.Where("")
+	t.sqlLog = "INSERT OR IGNORE INTO " + schema.Quote(t.Log()) + " VALUES(" + placeholders(len(t.PK)+1) + ")"
+	t.sqlFromLog = t.extractSQL(true, "l.v > ? AND l.v <= ? ORDER BY l.v LIMIT ?")
+	t.sqlOne = t.extractSQL(false, t.Where("k.")+" AND k.__v > ? AND k.__v <= ?")
+	t.adoptSQL = map[string]adoptStmts{}
+	t.cellSQL = map[string]cellStmts{}
+	for _, c := range t.counters {
+		t.hasCounters = t.hasCounters || c
+	}
 }
 
 // ref is a foreign key seen from the parent.
@@ -191,6 +246,9 @@ func (s *Store) prepareSchema(ctx context.Context) error {
 				return fmt.Errorf("table %s: foreign key to %s, which is not replicated", st.Name, fk.Parent)
 			case child != nil:
 				parent.refs = append(parent.refs, ref{child: child, fk: fk})
+				if parent == child {
+					child.selfRef = true
+				}
 			case parent != nil && restricts(fk):
 				return fmt.Errorf("table %s: a table that is not replicated needs ON DELETE CASCADE, SET NULL or SET DEFAULT on its foreign key to %s", st.Name, fk.Parent)
 			}
@@ -220,8 +278,10 @@ func (s *Store) prepareSchema(ctx context.Context) error {
 		_ = s.wc.run(ctx, "ROLLBACK")
 		return err
 	}
-	for _, t := range s.order {
-		for _, sql := range schema.Triggers(t.Table) {
+	for i, t := range s.order {
+		t.idx = i
+		t.prepareSQL()
+		for _, sql := range schema.Triggers(t.Table, i) {
 			if err := s.wc.run(ctx, sql); err != nil {
 				return fmt.Errorf("table %s: %w", t.Name, err)
 			}

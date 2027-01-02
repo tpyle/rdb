@@ -162,16 +162,25 @@ func (s *Store) DropTombstones(ctx context.Context, upto uint64) (int64, error) 
 	if upto <= floor {
 		return 0, nil
 	}
+	// The rows are found through the log tables, which must therefore
+	// hold every change up to upto.
+	if err := s.flushLog(ctx); err != nil {
+		return 0, err
+	}
 	if err := s.wc.run(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return 0, err
 	}
 	var total int64
 	err = func() error {
 		for _, t := range s.order {
+			clock, log := schema.Quote(t.Clock()), schema.Quote(t.Log())
+			keys := "(" + quoteList(t.PK) + ")"
 			// Rows deleted here may be inserted again later, on this
 			// node or on one that reads from it; they must then start
 			// above the causal length that is forgotten now.
-			top, err := s.wc.all(ctx, "SELECT max(__cl) FROM "+schema.Quote(t.Clock())+" WHERE __v > ? AND __v <= ? AND __cl % 2 = 0", floor, upto)
+			dead := " FROM " + clock + " WHERE __cl % 2 = 0 AND __v > ? AND __v <= ? AND " + keys +
+				" IN (SELECT " + quoteList(t.PK) + " FROM " + log + " WHERE v > ? AND v <= ?)"
+			top, err := s.wc.all(ctx, "SELECT max(__cl)"+dead, floor, upto, floor, upto)
 			if err != nil {
 				return err
 			}
@@ -180,7 +189,7 @@ func (s *Store) DropTombstones(ctx context.Context, upto uint64) (int64, error) 
 					return err
 				}
 			}
-			res, err := s.wc.exec(ctx, "DELETE FROM "+schema.Quote(t.Clock())+" WHERE __v > ? AND __v <= ? AND __cl % 2 = 0", named([]any{floor, upto}))
+			res, err := s.wc.exec(ctx, "DELETE"+dead, named([]any{floor, upto, floor, upto}))
 			if err != nil {
 				return err
 			}

@@ -52,12 +52,23 @@ what the node sees. Concurrent changes from other nodes are added on top.
   dozen nodes, not hundreds.
 - One write transaction runs at a time on a node, as in SQLite.
 
+## Very large transactions
+
+A node keeps a short note in memory for every row a transaction changes,
+roughly a hundred bytes each, until the transaction has committed and
+the notes were written out. A transaction that changes millions of rows
+therefore needs a few hundred megabytes for a moment. It also travels to
+the other nodes in one piece. Split bulk loads into transactions of some
+thousand rows where you can.
+
 ## Power failures
 
 By default a commit does not wait for the disk, so a node whose machine
 loses power can lose its last few transactions. When it starts again it
 notices, and gets back from the other nodes whatever they had already
-read. Transactions that no other node had read are gone. Use
+read. Transactions that no other node had read are gone. The first
+start after such a stop, or after the program was killed, also reads
+through every table once, which takes a moment on a large database. Use
 `rdb.WithFullSync()` where that is not acceptable; writes then take as
 long as the disk needs to confirm them.
 
