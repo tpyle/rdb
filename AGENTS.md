@@ -104,7 +104,10 @@ CGO=1 ./go.sh go test -race ./...          # the race detector needs cgo
   log tables, never both in one call. A log entry counts only if the
   clock row still has that `__v`; `CompactLog` (run by housekeeping)
   deletes the rest. After an unclean stop the missing entries are
-  restored by scanning the clock tables (`rebuildLog`).
+  restored by scanning the clock tables (`rebuildLog`). Writing out
+  2048 entries takes about 2 ms (up to 7 ms measured), paid by the
+  write that fills the list; WAL checkpoints cause stalls of the same
+  size.
 - `Extract` starts its read transaction while it holds the write lock
   for a moment, so the transaction sees exactly the commits up to the
   sequence number the batch is cut at. Without that a row changed by a
@@ -235,6 +238,13 @@ Recorded because the plan document describes an earlier design:
   to start such a node empty instead.
 
 ## Testing notes
+
+- The compose stack in `examples/service` runs under podman with
+  `podman-compose` (`pip install podman-compose` in a virtual
+  environment; it is not installed on the host). podman builds images
+  in OCI format, which drops the Dockerfile's `HEALTHCHECK`, so the
+  compose file repeats it. Checked by hand: replication, likes from two
+  nodes, stop/start, and `podman kill -s KILL` followed by a start.
 
 - `internal/store/converge_test.go` is the main safety net: random
   operations on several stores with random sync order, checked for equal

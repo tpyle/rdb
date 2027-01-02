@@ -17,6 +17,14 @@ x-node: &node
     dockerfile: examples/service/Dockerfile
   image: rdb-service
   restart: unless-stopped
+  # Repeats the check from the Dockerfile: podman builds images in a
+  # format that does not keep it.
+  healthcheck:
+    test: ["CMD", "/service", "healthcheck"]
+    interval: 5s
+    timeout: 4s
+    start_period: 10s
+    retries: 3
 
 x-env: &env
   # Every instance lists all instances; its own address is ignored.
